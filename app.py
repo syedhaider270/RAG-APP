@@ -1,14 +1,15 @@
 
+# ============================================================
+# PDF RAG APPLICATION
+# Streamlit + Groq + FAISS + Sentence Transformers
+# ============================================================
+
 import os
 import io
 import hashlib
-import importlib.metadata
+import importlib
 import numpy as np
 import streamlit as st
-
-from groq import Groq
-from sentence_transformers import SentenceTransformer
-import faiss
 
 
 # ============================================================
@@ -31,35 +32,54 @@ DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
 
 # ============================================================
-# 2. PDF READER IMPORT WITH FALLBACK
+# 2. CHECK AND IMPORT DEPENDENCIES
 # ============================================================
 
-# Try pypdf first. If unavailable, use PyPDF2 as a fallback.
-# Both libraries are included in requirements.txt.
-
-try:
-    from pypdf import PdfReader
-    PDF_LIBRARY = "pypdf"
-
-except ImportError:
+def import_dependency(module_name, package_name):
+    """
+    Import a package safely and provide a useful error
+    if the package is missing from the deployment.
+    """
 
     try:
-        from PyPDF2 import PdfReader
-        PDF_LIBRARY = "PyPDF2"
+        return importlib.import_module(module_name)
 
-    except ImportError:
+    except ImportError as error:
 
         st.error(
-            "Neither pypdf nor PyPDF2 is installed. "
-            "Please check requirements.txt and Streamlit deployment logs."
+            f"Required package '{package_name}' is not installed."
         )
 
         st.code(
-            "pypdf>=5.0.0,<7.0.0\n"
-            "PyPDF2>=3.0.0,<4.0.0"
+            f"Add this line to requirements.txt:\n"
+            f"{package_name}"
+        )
+
+        st.caption(
+            f"Original import error: {error}"
         )
 
         st.stop()
+
+
+# Import PDF library.
+pypdf = import_dependency("pypdf", "pypdf")
+PdfReader = pypdf.PdfReader
+
+# Import Groq SDK.
+groq_module = import_dependency("groq", "groq")
+Groq = groq_module.Groq
+
+# Import FAISS.
+faiss = import_dependency("faiss", "faiss-cpu")
+
+# Import Sentence Transformers.
+sentence_transformers = import_dependency(
+    "sentence_transformers",
+    "sentence-transformers"
+)
+
+SentenceTransformer = sentence_transformers.SentenceTransformer
 
 
 # ============================================================
@@ -68,21 +88,22 @@ except ImportError:
 
 st.markdown("""
 <style>
-.main-header {
-    font-size: 2.2rem;
-    font-weight: 700;
-    color: #6366F1;
+
+.main-title {
     text-align: center;
+    font-size: 36px;
+    font-weight: bold;
+    color: #6366F1;
 }
 
-.sub-header {
+.sub-title {
     text-align: center;
     color: gray;
     margin-bottom: 25px;
 }
 
 div[data-testid="stMetric"] {
-    background-color: rgba(99, 102, 241, 0.08);
+    background: rgba(99, 102, 241, 0.08);
     padding: 15px;
     border-radius: 10px;
 }
@@ -97,17 +118,17 @@ div[data-testid="stMetric"] {
 
 def initialize_session_state():
 
-    defaults = {
+    default_values = {
         "messages": [],
         "document_hash": None,
         "faiss_index": None,
         "document_chunks": [],
         "document_name": None,
-        "page_count": 0,
+        "total_pages": 0,
         "skipped_pages": 0
     }
 
-    for key, value in defaults.items():
+    for key, value in default_values.items():
 
         if key not in st.session_state:
             st.session_state[key] = value
@@ -123,29 +144,31 @@ initialize_session_state()
 @st.cache_resource(show_spinner="Loading embedding model...")
 def load_embedding_model(model_name):
 
+    """
+    Load embedding model once and cache it.
+    """
+
     model = SentenceTransformer(model_name)
 
     return model
 
 
 # ============================================================
-# 6. EXTRACT PDF TEXT PAGE BY PAGE
+# 6. PDF EXTRACTION
 # ============================================================
 
 def extract_pdf_text(pdf_bytes):
 
     """
-    Extract text from each PDF page.
+    Extract PDF text page by page.
 
-    Empty and scanned pages are skipped.
-    Scanned PDFs require OCR, which is not included.
+    Pages without extractable text are skipped.
+    Scanned PDF pages require OCR and are not processed.
     """
 
-    pdf_file = io.BytesIO(pdf_bytes)
+    reader = PdfReader(io.BytesIO(pdf_bytes))
 
-    reader = PdfReader(pdf_file)
-
-    pages = []
+    extracted_pages = []
 
     skipped_pages = 0
 
@@ -158,19 +181,22 @@ def extract_pdf_text(pdf_bytes):
 
         try:
 
-            extracted_text = page.extract_text() or ""
+            text = page.extract_text() or ""
 
-            extracted_text = extracted_text.strip()
+            text = text.strip()
 
-            if not extracted_text:
+            if not text:
 
                 skipped_pages += 1
 
                 continue
 
-            pages.append({
+            extracted_pages.append({
+
                 "page": page_number,
-                "text": extracted_text
+
+                "text": text
+
             })
 
         except Exception as error:
@@ -178,31 +204,30 @@ def extract_pdf_text(pdf_bytes):
             skipped_pages += 1
 
             print(
-                f"Page {page_number} extraction error: {error}"
+                f"Error extracting page {page_number}: {error}"
             )
 
-    return pages, total_pages, skipped_pages
+    return extracted_pages, total_pages, skipped_pages
 
 
 # ============================================================
 # 7. TEXT CHUNKING
 # ============================================================
 
-def split_text_into_chunks(
-    pages,
-    chunk_size=CHUNK_SIZE,
-    overlap=CHUNK_OVERLAP
-):
+def split_text_into_chunks(pages):
 
     """
-    Split PDF text into overlapping chunks.
+    Split PDF text into chunks.
 
-    Each chunk retains its original PDF page number.
+    Chunk size = 800 characters.
+    Overlap = 100 characters.
+
+    Each chunk contains its original page number.
     """
 
     chunks = []
 
-    step = chunk_size - overlap
+    step = CHUNK_SIZE - CHUNK_OVERLAP
 
     for page_data in pages:
 
@@ -215,7 +240,7 @@ def split_text_into_chunks(
         while start < len(text):
 
             end = min(
-                start + chunk_size,
+                start + CHUNK_SIZE,
                 len(text)
             )
 
@@ -223,14 +248,14 @@ def split_text_into_chunks(
 
             if chunk_text:
 
-                formatted_chunk = (
+                formatted_text = (
                     f"[Page {page_number}]\n"
                     f"{chunk_text}"
                 )
 
                 chunks.append({
 
-                    "text": formatted_chunk,
+                    "text": formatted_text,
 
                     "page": page_number
 
@@ -245,7 +270,7 @@ def split_text_into_chunks(
 
 
 # ============================================================
-# 8. CREATE FAISS VECTOR INDEX
+# 8. CREATE FAISS VECTOR DATABASE
 # ============================================================
 
 @st.cache_resource(show_spinner="Creating FAISS vector database...")
@@ -256,11 +281,10 @@ def create_faiss_index(
 ):
 
     """
-    Convert text chunks into embeddings and store them
-    in a FAISS vector index.
+    Generate embeddings and store them in FAISS.
 
-    Normalized embeddings allow inner product search
-    to work as cosine similarity search.
+    Normalized vectors allow cosine similarity search
+    using FAISS inner product.
     """
 
     model = load_embedding_model(model_name)
@@ -287,10 +311,10 @@ def create_faiss_index(
 
 
 # ============================================================
-# 9. RETRIEVE TOP 4 RELEVANT CHUNKS
+# 9. RETRIEVE TOP 4 CHUNKS
 # ============================================================
 
-def retrieve_relevant_chunks(
+def retrieve_chunks(
     question,
     index,
     chunks,
@@ -298,8 +322,7 @@ def retrieve_relevant_chunks(
 ):
 
     """
-    Convert the user question into an embedding
-    and retrieve the top 4 matching PDF chunks.
+    Retrieve the four most relevant PDF chunks.
     """
 
     question_embedding = model.encode(
@@ -313,14 +336,11 @@ def retrieve_relevant_chunks(
         dtype=np.float32
     )
 
-    number_of_results = min(
-        TOP_K,
-        index.ntotal
-    )
+    k = min(TOP_K, index.ntotal)
 
     scores, indices = index.search(
         question_embedding,
-        number_of_results
+        k
     )
 
     retrieved_chunks = []
@@ -343,26 +363,27 @@ def retrieve_relevant_chunks(
 
 
 # ============================================================
-# 10. GROQ API KEY
+# 10. GROQ API KEY CONFIGURATION
 # ============================================================
 
-def get_groq_api_key():
+def get_api_key():
 
     """
-    Read API key from Streamlit secrets or environment.
+    Read Groq API key from Streamlit secrets
+    or environment variables.
     """
 
     try:
 
-        api_key = st.secrets.get("GROQ_API_KEY")
+        key = st.secrets.get("GROQ_API_KEY")
 
-        if api_key:
-            return api_key
+        if key:
+            return key
 
     except Exception:
         pass
 
-    return os.getenv("GROQ_API_KEY")
+    return os.getenv("GROQ_API_KEY", "")
 
 
 # ============================================================
@@ -377,10 +398,10 @@ def generate_answer(
 ):
 
     """
-    Generate an answer using only retrieved PDF context.
+    Send retrieved PDF context to Groq.
 
-    Conversation history is used only to understand
-    follow-up questions, not as factual evidence.
+    The model must answer strictly using the
+    currently retrieved PDF context.
     """
 
     client = Groq(api_key=api_key)
@@ -390,61 +411,59 @@ def generate_answer(
         DEFAULT_GROQ_MODEL
     )
 
-    # Prepare retrieved context.
+    # Prepare context from retrieved chunks.
     context = ""
 
-    for i, chunk in enumerate(
+    for number, chunk in enumerate(
         retrieved_chunks,
         start=1
     ):
 
         context += f"""
-RETRIEVED CHUNK {i}
+RETRIEVED CHUNK {number}
 
-Original PDF Page: {chunk['page']}
+PDF PAGE: {chunk['page']}
 
-Content:
+CONTENT:
 {chunk['text']}
 
 ---------------------------
 """
 
+    # Strict system prompt.
     system_prompt = """
-You are a strict PDF-based AI assistant.
+You are a strict PDF-based question-answering assistant.
 
-You must answer questions using ONLY the retrieved
-PDF context supplied in the current user message.
+Your ONLY source of factual information is the
+retrieved PDF context provided in the current question.
 
-STRICT RULES:
+STRICT INSTRUCTIONS:
 
-1. Never use external knowledge or assumptions.
+1. Answer only using the retrieved PDF context.
 
-2. Every factual statement must be supported
-   by the retrieved PDF context.
+2. Never use external knowledge, assumptions,
+   or information from your training data.
 
-3. Cite the original PDF page number using:
-   [page X]
+3. Cite the original PDF page number for every
+   factual claim using [page X].
 
-4. If information is not available in the retrieved
+4. If the answer is not supported by the retrieved
    context, respond EXACTLY:
 
-   I could not find this information in the uploaded document.
+I could not find this information in the uploaded document.
 
-5. Never invent facts, figures, or citations.
+5. Never invent facts, numbers, or page references.
 
-6. Chat history may help understand follow-up questions,
-   but it is NOT factual evidence.
+6. Conversation history is only for understanding
+   follow-up questions. It is not factual evidence.
 
-7. If the current retrieved context does not contain
-   enough information, use the exact missing-information
-   response above.
+7. If a follow-up question cannot be answered from
+   the current retrieved context, use the exact
+   missing-information response.
 
-8. Explain answers in clear, beginner-friendly language.
+8. Use simple, beginner-friendly explanations.
 
-9. Do not claim that information is present in the
-   entire PDF when it is not present in retrieved context.
-
-The uploaded PDF context is your only source of truth.
+The retrieved PDF context is your only source of truth.
 """
 
     messages = [
@@ -454,17 +473,18 @@ The uploaded PDF context is your only source of truth.
         }
     ]
 
-    # Include only recent conversation turns.
-    recent_history = chat_history[-6:]
-
-    for message in recent_history:
+    # Include recent history for conversational continuity.
+    for message in chat_history[-6:]:
 
         messages.append({
+
             "role": message["role"],
+
             "content": message["content"]
+
         })
 
-    # Current question and retrieved context.
+    # Current question and retrieved evidence.
     messages.append({
 
         "role": "user",
@@ -478,8 +498,8 @@ USER QUESTION:
 
 {question}
 
-Answer using only the retrieved context.
-Include original PDF page citations.
+Answer strictly from the retrieved PDF context.
+Provide original page citations.
 """
 
     })
@@ -499,57 +519,53 @@ Include original PDF page citations.
     answer = response.choices[0].message.content
 
     if not answer:
-        raise ValueError("Groq returned an empty response.")
+
+        raise ValueError(
+            "Groq returned an empty response."
+        )
 
     return answer.strip()
 
 
 # ============================================================
-# 12. DISPLAY RETRIEVED CHUNKS
+# 12. CLASSROOM MODE
 # ============================================================
 
-def display_retrieved_chunks(
-    chunks,
-    unique_id,
-    expanded=True
-):
+def display_retrieved_chunks(chunks, unique_id):
 
     """
-    Classroom Mode:
-    Display the exact chunks retrieved from FAISS
-    and supplied to the Groq model.
+    Display the exact chunks sent to Groq.
     """
 
     with st.expander(
-        "🎓 Classroom Mode — Retrieved PDF Chunks",
-        expanded=expanded
+        "🎓 Classroom Mode — View Retrieved Chunks",
+        expanded=True
     ):
 
         st.caption(
-            "These are the exact retrieved chunks supplied "
-            "to the AI model."
+            "These are the exact PDF chunks retrieved "
+            "from FAISS and supplied to the Groq model."
         )
 
-        for i, chunk in enumerate(
+        for number, chunk in enumerate(
             chunks,
             start=1
         ):
 
             st.markdown(
-                f"**Chunk {i} | PDF Page {chunk['page']}**"
+                f"**Chunk {number} | Page {chunk['page']}**"
             )
 
             st.caption(
-                f"Similarity Score: "
-                f"{chunk['similarity']:.4f}"
+                f"Similarity Score: {chunk['similarity']:.4f}"
             )
 
             st.text_area(
-                label=f"Retrieved Chunk {i} Content",
+                f"Retrieved Chunk {number}",
                 value=chunk["text"],
                 height=150,
                 disabled=True,
-                key=f"{unique_id}_chunk_{i}"
+                key=f"{unique_id}_{number}"
             )
 
 
@@ -558,13 +574,13 @@ def display_retrieved_chunks(
 # ============================================================
 
 st.markdown(
-    '<div class="main-header">📚 PDF AI Assistant</div>',
+    '<div class="main-title">📚 PDF AI Assistant</div>',
     unsafe_allow_html=True
 )
 
 st.markdown(
-    '<div class="sub-header">'
-    'Upload your PDF and ask questions using AI'
+    '<div class="sub-title">'
+    'Upload a PDF document and ask questions using AI'
     '</div>',
     unsafe_allow_html=True
 )
@@ -576,11 +592,11 @@ st.markdown(
 
 with st.sidebar:
 
-    st.title("⚙️ Application Settings")
+    st.title("⚙️ Settings")
 
-    st.subheader("Groq API")
+    st.subheader("Groq API Configuration")
 
-    api_key = get_groq_api_key()
+    api_key = get_api_key()
 
     if not api_key:
 
@@ -595,15 +611,15 @@ with st.sidebar:
 
     st.info(
         f"""
-        Embedding Model: {EMBEDDING_MODEL}
+        **Embedding Model**
 
-        Chunk Size: {CHUNK_SIZE}
+        {EMBEDDING_MODEL}
 
-        Overlap: {CHUNK_OVERLAP}
+        **Chunk Size:** {CHUNK_SIZE}
 
-        Retrieval K: {TOP_K}
+        **Overlap:** {CHUNK_OVERLAP}
 
-        PDF Library: {PDF_LIBRARY}
+        **Retrieval K:** {TOP_K}
         """
     )
 
@@ -633,7 +649,7 @@ with st.sidebar:
 
         st.session_state.document_name = None
 
-        st.session_state.page_count = 0
+        st.session_state.total_pages = 0
 
         st.session_state.skipped_pages = 0
 
@@ -647,7 +663,7 @@ with st.sidebar:
 st.subheader("📄 Upload PDF Document")
 
 uploaded_file = st.file_uploader(
-    "Choose your PDF file",
+    "Choose a PDF file",
     type=["pdf"]
 )
 
@@ -659,14 +675,13 @@ if uploaded_file is not None:
         pdf_bytes
     ).hexdigest()
 
-    # Process only when the uploaded document changes.
+    # Process only when a new PDF is uploaded.
     if document_hash != st.session_state.document_hash:
 
         try:
 
-            with st.spinner("Processing PDF document..."):
+            with st.spinner("Processing PDF..."):
 
-                # Extract PDF text.
                 pages, total_pages, skipped_pages = (
                     extract_pdf_text(pdf_bytes)
                 )
@@ -675,18 +690,18 @@ if uploaded_file is not None:
 
                     st.error(
                         "No extractable text found. "
-                        "Your PDF may be scanned or empty. "
-                        "OCR is not included."
+                        "This PDF may be scanned or empty."
                     )
 
                     st.stop()
 
-                # Generate chunks.
                 chunks = split_text_into_chunks(pages)
 
                 if not chunks:
 
-                    st.error("No valid chunks generated.")
+                    st.error(
+                        "Unable to generate document chunks."
+                    )
 
                     st.stop()
 
@@ -695,14 +710,12 @@ if uploaded_file is not None:
                     for chunk in chunks
                 ]
 
-                # Create FAISS index.
                 index = create_faiss_index(
                     document_hash,
                     chunk_texts,
                     EMBEDDING_MODEL
                 )
 
-                # Save processed document.
                 st.session_state.document_hash = document_hash
 
                 st.session_state.faiss_index = index
@@ -711,16 +724,17 @@ if uploaded_file is not None:
 
                 st.session_state.document_name = uploaded_file.name
 
-                st.session_state.page_count = total_pages
+                st.session_state.total_pages = total_pages
 
                 st.session_state.skipped_pages = skipped_pages
 
-                # Reset history for a new document.
                 st.session_state.messages = []
 
         except Exception as error:
 
-            st.error(f"PDF processing failed: {error}")
+            st.error(
+                f"PDF processing failed: {error}"
+            )
 
             st.stop()
 
@@ -732,14 +746,15 @@ if uploaded_file is not None:
 if st.session_state.faiss_index is not None:
 
     st.success(
-        f"Document processed: {st.session_state.document_name}"
+        f"Successfully processed: "
+        f"{st.session_state.document_name}"
     )
 
     col1, col2, col3 = st.columns(3)
 
     col1.metric(
         "Total Pages",
-        st.session_state.page_count
+        st.session_state.total_pages
     )
 
     col2.metric(
@@ -752,11 +767,11 @@ if st.session_state.faiss_index is not None:
         st.session_state.skipped_pages
     )
 
-    if st.session_state.skipped_pages > 0:
+    if st.session_state.skipped_pages:
 
         st.warning(
-            "Some pages had no extractable text. "
-            "Scanned pages require OCR."
+            "Some pages were skipped because they "
+            "contained no extractable text."
         )
 
     st.divider()
@@ -768,7 +783,7 @@ if st.session_state.faiss_index is not None:
 
 if st.session_state.faiss_index is not None:
 
-    st.subheader("💬 Ask Questions About Your PDF")
+    st.subheader("💬 Chat with Your PDF")
 
     # Display previous messages.
     for message in st.session_state.messages:
@@ -784,13 +799,12 @@ if st.session_state.faiss_index is not None:
 
                 display_retrieved_chunks(
                     message["chunks"],
-                    unique_id=message["id"],
-                    expanded=False
+                    message["id"]
                 )
 
-    # Accept new question.
+    # Accept user question.
     user_question = st.chat_input(
-        "Ask something about your PDF..."
+        "Ask a question about your PDF..."
     )
 
     if user_question:
@@ -798,17 +812,17 @@ if st.session_state.faiss_index is not None:
         if not api_key:
 
             st.error(
-                "Please enter your Groq API key in the sidebar."
+                "Please provide your Groq API key "
+                "in the sidebar."
             )
 
             st.stop()
 
-        # Show user question.
         with st.chat_message("user"):
 
             st.markdown(user_question)
 
-        # Save user message.
+        # Save user question.
         st.session_state.messages.append({
 
             "role": "user",
@@ -819,27 +833,26 @@ if st.session_state.faiss_index is not None:
 
         try:
 
-            # Load embedding model.
-            embedding_model = load_embedding_model(
-                EMBEDDING_MODEL
-            )
-
             with st.spinner(
-                "Retrieving document information and generating answer..."
+                "Searching PDF and generating answer..."
             ):
 
+                model = load_embedding_model(
+                    EMBEDDING_MODEL
+                )
+
                 # Retrieve relevant chunks.
-                retrieved_chunks = retrieve_relevant_chunks(
+                retrieved_chunks = retrieve_chunks(
                     user_question,
                     st.session_state.faiss_index,
                     st.session_state.document_chunks,
-                    embedding_model
+                    model
                 )
 
                 if not retrieved_chunks:
 
                     raise ValueError(
-                        "No relevant chunks found."
+                        "No relevant chunks retrieved."
                     )
 
                 # Generate answer.
@@ -850,9 +863,8 @@ if st.session_state.faiss_index is not None:
                     api_key
                 )
 
-            # Generate unique ID for this response.
             response_id = (
-                f"response_{len(st.session_state.messages)}"
+                f"answer_{len(st.session_state.messages)}"
             )
 
             with st.chat_message("assistant"):
@@ -861,8 +873,7 @@ if st.session_state.faiss_index is not None:
 
                 display_retrieved_chunks(
                     retrieved_chunks,
-                    unique_id=response_id,
-                    expanded=True
+                    response_id
                 )
 
             # Save answer and exact retrieved chunks.
@@ -914,6 +925,6 @@ else:
 st.divider()
 
 st.caption(
-    "PDF AI Assistant | Streamlit + Groq + FAISS + "
-    "Sentence Transformers"
+    "PDF AI Assistant | Built using Streamlit, Groq, "
+    "FAISS and Sentence Transformers"
 )
