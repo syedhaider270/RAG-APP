@@ -1,18 +1,24 @@
 
 import os
-import re
 import streamlit as st
 import numpy as np
-import faiss
 
 from pypdf import PdfReader
 from groq import Groq
 from sentence_transformers import SentenceTransformer
 
+# Try importing FAISS
+try:
+    import faiss
+    FAISS_AVAILABLE = True
+except ImportError:
+    faiss = None
+    FAISS_AVAILABLE = False
 
-# =========================================================
+
+# =====================================================
 # 1. PAGE CONFIGURATION
-# =========================================================
+# =====================================================
 
 st.set_page_config(
     page_title="PDF RAG Assistant",
@@ -20,13 +26,7 @@ st.set_page_config(
     layout="wide"
 )
 
-
-# =========================================================
-# 2. APPLICATION SETTINGS
-# =========================================================
-
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-
 GROQ_MODEL = "llama-3.3-70b-versatile"
 
 CHUNK_SIZE = 800
@@ -34,29 +34,26 @@ CHUNK_OVERLAP = 100
 TOP_K = 4
 
 
-# =========================================================
-# 3. LOAD EMBEDDING MODEL
-# =========================================================
+# =====================================================
+# 2. LOAD EMBEDDING MODEL
+# =====================================================
 
 @st.cache_resource
 def load_embedding_model():
     return SentenceTransformer(EMBEDDING_MODEL)
 
 
-# =========================================================
-# 4. PDF TEXT EXTRACTION
-# =========================================================
+# =====================================================
+# 3. EXTRACT PDF TEXT
+# =====================================================
 
 def extract_text_from_pdf(uploaded_file):
 
-    pdf_reader = PdfReader(uploaded_file)
+    reader = PdfReader(uploaded_file)
 
     pages = []
 
-    for page_number, page in enumerate(
-        pdf_reader.pages,
-        start=1
-    ):
+    for page_number, page in enumerate(reader.pages, start=1):
 
         text = page.extract_text()
 
@@ -69,17 +66,16 @@ def extract_text_from_pdf(uploaded_file):
 
     if not pages:
         raise ValueError(
-            "No readable text found in this PDF. "
-            "The document may contain scanned images. "
-            "Please upload a text-based PDF."
+            "No readable text found. "
+            "The PDF may contain scanned images."
         )
 
     return pages
 
 
-# =========================================================
-# 5. TEXT CHUNKING
-# =========================================================
+# =====================================================
+# 4. CREATE TEXT CHUNKS
+# =====================================================
 
 def create_chunks(pages):
 
@@ -113,18 +109,15 @@ def create_chunks(pages):
     return chunks
 
 
-# =========================================================
-# 6. CREATE FAISS VECTOR DATABASE
-# =========================================================
+# =====================================================
+# 5. CREATE VECTOR DATABASE
+# =====================================================
 
 def create_vector_database(chunks):
 
     model = load_embedding_model()
 
-    texts = [
-        chunk["text"]
-        for chunk in chunks
-    ]
+    texts = [chunk["text"] for chunk in chunks]
 
     embeddings = model.encode(
         texts,
@@ -138,20 +131,33 @@ def create_vector_database(chunks):
         dtype=np.float32
     )
 
-    dimension = embeddings.shape[1]
+    if FAISS_AVAILABLE:
 
-    index = faiss.IndexFlatIP(dimension)
+        dimension = embeddings.shape[1]
 
-    index.add(embeddings)
+        index = faiss.IndexFlatIP(dimension)
 
-    return index
+        index.add(embeddings)
+
+        return {
+            "type": "faiss",
+            "index": index
+        }
+
+    else:
+
+        # NumPy fallback
+        return {
+            "type": "numpy",
+            "index": embeddings
+        }
 
 
-# =========================================================
-# 7. RETRIEVE RELEVANT CHUNKS
-# =========================================================
+# =====================================================
+# 6. RETRIEVE RELEVANT CHUNKS
+# =====================================================
 
-def retrieve_chunks(question, chunks, index):
+def retrieve_chunks(question, chunks, vector_db):
 
     model = load_embedding_model()
 
@@ -166,32 +172,45 @@ def retrieve_chunks(question, chunks, index):
         dtype=np.float32
     )
 
-    number_of_results = min(
-        TOP_K,
-        len(chunks)
-    )
+    number_of_results = min(TOP_K, len(chunks))
 
-    scores, indices = index.search(
-        question_embedding,
-        number_of_results
-    )
+    if vector_db["type"] == "faiss":
+
+        scores, indices = vector_db["index"].search(
+            question_embedding,
+            number_of_results
+        )
+
+        selected_indices = indices[0]
+
+    else:
+
+        # NumPy cosine similarity
+        embeddings = vector_db["index"]
+
+        similarities = np.dot(
+            embeddings,
+            question_embedding[0]
+        )
+
+        selected_indices = np.argsort(
+            similarities
+        )[::-1][:number_of_results]
 
     retrieved_chunks = []
 
-    for idx in indices[0]:
+    for idx in selected_indices:
 
         if idx >= 0:
 
-            retrieved_chunks.append(
-                chunks[idx]
-            )
+            retrieved_chunks.append(chunks[int(idx)])
 
     return retrieved_chunks
 
 
-# =========================================================
-# 8. GROQ AI RESPONSE
-# =========================================================
+# =====================================================
+# 7. GENERATE GROQ RESPONSE
+# =====================================================
 
 def generate_answer(question, retrieved_chunks, chat_history):
 
@@ -203,7 +222,7 @@ def generate_answer(question, retrieved_chunks, chat_history):
     if not api_key:
         raise ValueError(
             "Groq API key is missing. "
-            "Add GROQ_API_KEY in Streamlit Secrets."
+            "Add GROQ_API_KEY to Streamlit Secrets."
         )
 
     client = Groq(api_key=api_key)
@@ -216,23 +235,17 @@ def generate_answer(question, retrieved_chunks, chat_history):
     system_prompt = """
 You are a helpful PDF document assistant.
 
-Answer the user's question using ONLY the information
-provided in the retrieved document context.
+Answer questions using ONLY the retrieved document context.
 
 Rules:
+1. Never use outside knowledge.
+2. Never invent information.
+3. If the answer is unavailable, respond exactly:
 
-1. Do not use outside knowledge.
-2. Do not invent information.
-3. If the answer is not available in the context, respond
-   exactly with:
+I could not find this information in the uploaded document
 
-   I could not find this information in the uploaded document
-
-4. Include page references in your answers using this format:
-   [page X]
-
-5. Keep answers clear, accurate, and well structured.
-6. If multiple pages support the answer, cite all relevant pages.
+4. Cite supporting pages using [page X].
+5. Keep answers clear and well structured.
 """
 
     messages = [
@@ -242,7 +255,6 @@ Rules:
         }
     ]
 
-    # Include recent conversation history
     for message in chat_history[-6:]:
 
         if message["role"] in ["user", "assistant"]:
@@ -259,7 +271,7 @@ Retrieved document context:
 
 {context}
 
-User question:
+Question:
 
 {question}
 """
@@ -275,9 +287,9 @@ User question:
     return response.choices[0].message.content
 
 
-# =========================================================
-# 9. SESSION STATE
-# =========================================================
+# =====================================================
+# 8. SESSION STATE
+# =====================================================
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -285,37 +297,37 @@ if "messages" not in st.session_state:
 if "chunks" not in st.session_state:
     st.session_state.chunks = None
 
-if "faiss_index" not in st.session_state:
-    st.session_state.faiss_index = None
+if "vector_db" not in st.session_state:
+    st.session_state.vector_db = None
 
 if "document_name" not in st.session_state:
     st.session_state.document_name = None
 
 
-# =========================================================
-# 10. APPLICATION INTERFACE
-# =========================================================
+# =====================================================
+# 9. APPLICATION INTERFACE
+# =====================================================
 
 st.title("📚 PDF RAG Assistant")
 
 st.write(
-    "Upload a PDF document and ask questions about its content. "
-    "The AI will retrieve relevant information from your document."
+    "Upload a PDF document and ask questions "
+    "based on its contents."
 )
 
 st.divider()
 
 
-# =========================================================
-# 11. SIDEBAR
-# =========================================================
+# =====================================================
+# 10. SIDEBAR
+# =====================================================
 
 with st.sidebar:
 
-    st.header("📄 Upload Document")
+    st.header("Upload PDF")
 
     uploaded_file = st.file_uploader(
-        "Choose a PDF file",
+        "Choose a PDF document",
         type=["pdf"]
     )
 
@@ -327,40 +339,32 @@ with st.sidebar:
     st.divider()
 
     classroom_mode = st.checkbox(
-        "Enable Classroom Mode",
-        value=False
+        "Enable Classroom Mode"
     )
 
-    if st.button(
-        "Clear Chat History",
-        use_container_width=True
-    ):
-
+    if st.button("Clear Chat History"):
         st.session_state.messages = []
         st.rerun()
 
-    if st.button(
-        "Reset Application",
-        use_container_width=True
-    ):
+    if st.button("Reset Application"):
 
         st.session_state.messages = []
         st.session_state.chunks = None
-        st.session_state.faiss_index = None
+        st.session_state.vector_db = None
         st.session_state.document_name = None
 
         st.rerun()
 
 
-# =========================================================
-# 12. PROCESS UPLOADED PDF
-# =========================================================
+# =====================================================
+# 11. PROCESS PDF
+# =====================================================
 
 if process_button:
 
     if uploaded_file is None:
 
-        st.warning("Please upload a PDF document first.")
+        st.warning("Please upload a PDF first.")
 
     else:
 
@@ -377,20 +381,15 @@ if process_button:
                 chunks = create_chunks(pages)
 
             if not chunks:
-                raise ValueError(
-                    "No text chunks could be created."
-                )
+                raise ValueError("No text chunks were created.")
 
-            with st.spinner(
-                "Creating embeddings and FAISS database..."
-            ):
+            with st.spinner("Creating embeddings and vector database..."):
 
-                index = create_vector_database(chunks)
+                vector_db = create_vector_database(chunks)
 
             st.session_state.chunks = chunks
-            st.session_state.faiss_index = index
+            st.session_state.vector_db = vector_db
             st.session_state.document_name = uploaded_file.name
-
             st.session_state.messages = []
 
             st.success("PDF processed successfully!")
@@ -400,9 +399,9 @@ if process_button:
             st.error(f"PDF processing failed: {str(e)}")
 
 
-# =========================================================
-# 13. DOCUMENT INFORMATION
-# =========================================================
+# =====================================================
+# 12. DOCUMENT INFORMATION
+# =====================================================
 
 if st.session_state.chunks is not None:
 
@@ -410,26 +409,29 @@ if st.session_state.chunks is not None:
         f"Active document: {st.session_state.document_name}"
     )
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
 
-    with col1:
-        st.metric(
-            "Total Text Chunks",
-            len(st.session_state.chunks)
-        )
+    col1.metric(
+        "Total Chunks",
+        len(st.session_state.chunks)
+    )
 
-    with col2:
-        st.metric(
-            "Embedding Model",
-            "MiniLM-L6-v2"
-        )
+    col2.metric(
+        "Embedding Model",
+        "MiniLM-L6-v2"
+    )
+
+    col3.metric(
+        "Vector Database",
+        st.session_state.vector_db["type"].upper()
+    )
 
     st.divider()
 
 
-# =========================================================
-# 14. DISPLAY CHAT HISTORY
-# =========================================================
+# =====================================================
+# 13. DISPLAY CHAT HISTORY
+# =====================================================
 
 for message in st.session_state.messages:
 
@@ -443,9 +445,7 @@ for message in st.session_state.messages:
             and message.get("retrieved_chunks")
         ):
 
-            with st.expander(
-                "🔍 View Retrieved Document Chunks"
-            ):
+            with st.expander("View Retrieved Chunks"):
 
                 for i, chunk in enumerate(
                     message["retrieved_chunks"],
@@ -457,33 +457,28 @@ for message in st.session_state.messages:
                     )
 
                     st.write(chunk["text"])
-
                     st.divider()
 
 
-# =========================================================
-# 15. CHAT INPUT
-# =========================================================
+# =====================================================
+# 14. CHAT WITH PDF
+# =====================================================
 
 question = st.chat_input(
     "Ask a question about your PDF..."
 )
 
-
 if question:
 
     if (
         st.session_state.chunks is None
-        or st.session_state.faiss_index is None
+        or st.session_state.vector_db is None
     ):
 
-        st.warning(
-            "Please upload and process a PDF document first."
-        )
+        st.warning("Please process a PDF first.")
 
     else:
 
-        # Display user question
         st.session_state.messages.append({
             "role": "user",
             "content": question
@@ -494,19 +489,15 @@ if question:
 
         try:
 
-            with st.spinner(
-                "Searching your document..."
-            ):
+            with st.spinner("Searching document..."):
 
                 retrieved_chunks = retrieve_chunks(
                     question,
                     st.session_state.chunks,
-                    st.session_state.faiss_index
+                    st.session_state.vector_db
                 )
 
-            with st.spinner(
-                "Generating AI response..."
-            ):
+            with st.spinner("Generating AI response..."):
 
                 answer = generate_answer(
                     question,
@@ -514,7 +505,6 @@ if question:
                     st.session_state.messages[:-1]
                 )
 
-            # Save assistant response
             st.session_state.messages.append({
                 "role": "assistant",
                 "content": answer,
@@ -527,9 +517,7 @@ if question:
 
                 if classroom_mode:
 
-                    with st.expander(
-                        "🔍 View Retrieved Document Chunks"
-                    ):
+                    with st.expander("View Retrieved Chunks"):
 
                         for i, chunk in enumerate(
                             retrieved_chunks,
@@ -541,12 +529,10 @@ if question:
                             )
 
                             st.write(chunk["text"])
-
                             st.divider()
 
         except Exception as e:
 
             st.error(
-                f"An error occurred while generating the answer: {str(e)}"
+                f"An error occurred: {str(e)}"
             )
-
